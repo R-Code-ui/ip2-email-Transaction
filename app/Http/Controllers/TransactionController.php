@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Jobs\SendTransactionEmailJob;
 use App\Models\Transaction;
 use App\Models\Account;
 use Illuminate\Http\Request;
@@ -44,20 +45,18 @@ class TransactionController extends Controller
             'notes' => 'nullable|string',
         ]);
 
-        DB::transaction(function () use ($validated) {
-            $account = Account::findOrFail($validated['account_id']);
-            
-            // Calculate new balance based on transaction type
-            if ($validated['type'] === 'disbursement') {
-                // For disbursement, this adds to what customer owes (shouldn't normally happen after account creation)
-                $newBalance = $account->balance + $validated['amount'];
-            } else {
-                // For payment, this reduces what customer owes
-                $newBalance = $account->balance - $validated['amount'];
-            }
+        // ✅ SAVE DATA FIRST
+        $transaction = DB::transaction(function () use ($validated) {
 
-            // Create the transaction
-            Transaction::create([
+            $account = Account::with('customer')->findOrFail($validated['account_id']);
+
+            // Calculate balance
+            $newBalance = $validated['type'] === 'disbursement'
+                ? $account->balance + $validated['amount']
+                : $account->balance - $validated['amount'];
+
+            // Create transaction
+            $transaction = Transaction::create([
                 'account_id' => $validated['account_id'],
                 'transaction_number' => $validated['transaction_number'],
                 'type' => $validated['type'],
@@ -70,38 +69,21 @@ class TransactionController extends Controller
                 'processed_by' => Auth::id(),
             ]);
 
-            // Update account balance
+            // Update account
             $account->balance = $newBalance;
-            
-            // Update account status if fully paid
-            if ($newBalance <= 0) {
-                $account->status = 'paid';
-            }
-            
+            $account->status = $newBalance <= 0 ? 'paid' : 'active';
             $account->save();
+
+            return $transaction; // 👈 VERY IMPORTANT
         });
 
+        // ✅ DISPATCH JOB AFTER COMMIT
+        SendTransactionEmailJob::dispatch($transaction);
+
         return redirect()->route('transactions.index')
-            ->with('success', 'Transaction created successfully.');
+            ->with('success', 'Transaction created and email queued successfully.');
     }
 
-    /**
-     * Display the specified transaction.
-     */
-    public function show(Transaction $transaction)
-    {
-        $transaction->load('account.customer', 'processedBy');
-        return view('transactions.show', compact('transaction'));
-    }
-
-    /**
-     * Show the form for editing the specified transaction.
-     */
-    public function edit(Transaction $transaction)
-    {
-        $accounts = Account::with('customer')->get();
-        return view('transactions.edit', compact('transaction', 'accounts'));
-    }
 
     /**
      * Update the specified transaction in storage.
@@ -127,21 +109,21 @@ class TransactionController extends Controller
     {
         DB::transaction(function () use ($transaction) {
             $account = $transaction->account;
-            
+
             // Reverse the transaction effect on account balance
             if ($transaction->type === 'disbursement') {
                 $account->balance -= $transaction->amount;
             } else {
                 $account->balance += $transaction->amount;
             }
-            
+
             // Update account status
             if ($account->balance > 0 && $account->status === 'paid') {
                 $account->status = 'active';
             }
-            
+
             $account->save();
-            
+
             // Delete the transaction
             $transaction->delete();
         });
